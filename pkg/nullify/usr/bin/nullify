@@ -402,6 +402,8 @@ class Result:
     channel: str = ""
     duration: float | None = None
     url: str = ""
+    local: bool = False
+    mtime: float = 0.0
 
     def watch_url(self) -> str:
         return self.url if self.url else f"https://www.youtube.com/watch?v={self.video_id}"
@@ -437,6 +439,93 @@ def is_url(s: str) -> bool:
 def video_id_from_url(s: str) -> str:
     m = re.search(r"(?:v=|youtu\.be/|shorts/|embed/|live/)([A-Za-z0-9_-]{11})", s)
     return m.group(1) if m else ""
+
+
+# ---------------------------------------------------------------------------
+# Local library — downloaded files in the music dir
+# ---------------------------------------------------------------------------
+AUDIO_EXTS = {".m4a", ".mp3", ".opus", ".ogg", ".oga", ".flac", ".wav",
+              ".aac", ".weba", ".webm", ".mp4"}
+
+
+def scan_local_files(dest: Path) -> list[Result]:
+    """Walk `dest` for playable audio files, newest-name sorted A→Z."""
+    dest = Path(dest).expanduser()
+    found: list[Result] = []
+    try:
+        for root, dirs, files in os.walk(dest):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for fname in files:
+                if fname.startswith("."):
+                    continue
+                if os.path.splitext(fname)[1].lower() not in AUDIO_EXTS:
+                    continue
+                p = Path(root) / fname
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if not p.is_file():
+                    continue
+                # artist fallback: immediate parent folder under dest (e.g. Nullify/Artist/title.m4a)
+                artist = ""
+                try:
+                    if p.parent != dest and p.parent.parent == dest:
+                        artist = p.parent.name
+                except OSError:
+                    artist = ""
+                found.append(Result(
+                    video_id="local:" + str(p),
+                    title=p.stem,
+                    channel=artist,
+                    duration=None,
+                    url=str(p),
+                    local=True,
+                    mtime=st.st_mtime,
+                ))
+    except OSError:
+        pass
+    found.sort(key=lambda r: (r.title.casefold(), r.url))
+    return found
+
+
+def probe_local_meta(path: str, timeout: float = 6.0) -> dict:
+    """ffprobe duration + title/artist tags. Returns {} when unavailable."""
+    cmd = ["ffprobe", "-v", "error", "-show_entries",
+           "format=duration:format_tags=title,artist", "-of", "json", path]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, text=True)
+    except (FileNotFoundError, OSError):
+        return {}
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+            p.communicate()
+        except Exception:
+            pass
+        return {}
+    if p.returncode != 0:
+        return {}
+    try:
+        j = json.loads(out)
+    except Exception:
+        return {}
+    fmt = j.get("format") or {}
+    tags = fmt.get("tags") or {}
+    dur = fmt.get("duration")
+    try:
+        dur = float(dur) if dur is not None else None
+    except (TypeError, ValueError):
+        dur = None
+    return {
+        "duration": dur,
+        "title": str(tags.get("title") or "").strip(),
+        "artist": str(tags.get("artist") or "").strip(),
+    }
+
 
 
 def search_youtube(query: str, limit: int = 20, proc_holder: dict | None = None) -> tuple[list[Result], str | None]:
@@ -642,6 +731,12 @@ class Mpv:
         self.send(["set_property", "pause", False])
         self.send(["loadfile", url, "replace"])
 
+    def load_local(self, path: str) -> None:
+        # local files take no UA/header props; clear any left over from a stream
+        self.send(["set_property", "http-header-fields", ""])
+        self.send(["set_property", "pause", False])
+        self.send(["loadfile", path, "replace"])
+
     def cycle_pause(self) -> None:
         self.send(["cycle", "pause"])
 
@@ -745,6 +840,17 @@ class App:
         self.fullscreen_vis = False
         self.overlay: str | None = None  # None | "help" | "info"
 
+        # local library view
+        self.view = "search"          # search | library
+        self.search_results: list[Result] = []
+        self.search_selected = 0
+        self.search_scroll = 0
+        self.library: list[Result] = []
+        self.lib_selected = 0
+        self.lib_scroll = 0
+        self.lib_gen = 0
+        self.lib_scanning = False
+
         self.status_msg = ""
         self.status_kind = "info"
         self.status_until = 0.0
@@ -788,6 +894,7 @@ class App:
         size = shutil.get_terminal_size((120, 36))
         self.width, self.height = size.columns, size.lines
         self.dl = _make_downloader(self.dest_dir)
+        self.refresh_library()
         _, vis_h, _ = self._layout_dims(self.width, self.height)
         self.vis = _make_visualizer(self.width, max(2, vis_h), "bars")
         self._vis_dims = (self.width, max(2, vis_h))
@@ -853,11 +960,74 @@ class App:
             except Exception:
                 pass
 
+    # -- local library -------------------------------------------------------
+    def refresh_library(self) -> None:
+        self.lib_gen += 1
+        gen = self.lib_gen
+        self.lib_scanning = True
+
+        def work() -> None:
+            tracks = scan_local_files(self.dest_dir)
+            self.msgq.put(("lib", gen, tracks))
+
+        threading.Thread(target=work, name="nullify-lib", daemon=True).start()
+
+    def _enrich_library(self, gen: int, tracks: list[Result]) -> None:
+        def work() -> None:
+            for tr in tracks:
+                if gen != self.lib_gen or not self.running:
+                    return
+                meta = probe_local_meta(tr.url)
+                if gen != self.lib_gen:
+                    return
+                if not meta:
+                    continue
+                title = str(meta.get("title") or "").strip()
+                artist = str(meta.get("artist") or "").strip()
+                if title:
+                    tr.title = title
+                if artist:
+                    tr.channel = artist
+                dur = meta.get("duration")
+                if dur:
+                    try:
+                        tr.duration = float(dur)
+                    except (TypeError, ValueError):
+                        pass
+
+        threading.Thread(target=work, name="nullify-libmeta", daemon=True).start()
+
+    def _set_view(self, view: str) -> None:
+        if view == self.view:
+            return
+        if self.view == "search":
+            self.search_results = self.results
+            self.search_selected = self.selected
+            self.search_scroll = self.scroll_top
+        else:
+            self.library = self.results
+            self.lib_selected = self.selected
+            self.lib_scroll = self.scroll_top
+        self.view = view
+        if view == "library":
+            self.results = self.library
+            self.selected = self.lib_selected
+            self.scroll_top = self.lib_scroll
+            if not self.library:
+                self.refresh_library()
+        else:
+            self.results = self.search_results
+            self.selected = self.search_selected
+            self.scroll_top = self.search_scroll
+        self.prev_lines = []
+
     # -- search --------------------------------------------------------------
     def start_search(self, query: str) -> None:
         q = query.strip()
         if not q:
             return
+        if self.view != "search":
+            self._set_view("search")
         self.query = q
         self.search_gen += 1
         gen = self.search_gen
@@ -909,6 +1079,9 @@ class App:
         if self.mpv is None:
             self._set_status("mpv is not available", "error", 5)
             return
+        if res.local:
+            self._play_local(res, auto=auto)
+            return
         self._kill_resolve()
         self.now = res
         self.resolve_gen += 1
@@ -929,6 +1102,31 @@ class App:
             self.msgq.put(("resolve", gen, info, err, res))
 
         threading.Thread(target=work, name="nullify-resolve", daemon=True).start()
+
+    def _play_local(self, res: Result, auto: bool = False) -> None:
+        """Play a downloaded file straight through mpv — no yt-dlp resolve."""
+        if self.mpv is None:
+            return
+        self._kill_resolve()
+        self.resolve_gen += 1
+        self.now = res
+        self.resolving = False
+        self.loaded = True
+        self.paused = False
+        self.state = "playing"
+        self.time_pos = 0.0
+        self.duration = res.duration
+        try:
+            self.mpv.load_local(res.url)
+        except Exception as exc:
+            self.state = "error"
+            self.loaded = False
+            self._set_status(f"Play failed: {exc}", "error", 6)
+            return
+        _, gains = EQ_PRESETS[self.eq_idx]
+        if gains and any(gains):
+            self.mpv.set_af(eq_filter(gains))
+        self._set_status(("Up next: " if auto else "Playing: ") + res.title, "info", 3)
 
     def _on_end_file(self, reason: str, file_error: bool) -> None:
         if not self.loaded:
@@ -1026,6 +1224,9 @@ class App:
         if res is None:
             self._set_status("Nothing selected to download", "info", 3)
             return
+        if res.local:
+            self._set_status("Already in your local library", "info", 3)
+            return
         if self.dl is None:
             self._set_status("Download manager unavailable", "error", 4)
             return
@@ -1058,14 +1259,45 @@ class App:
                 self.searching = False
                 if err:
                     self.search_error = err
-                    self.results = []
+                    if self.view == "search":
+                        self.results = []
+                    else:
+                        self.search_results = []
                     self._set_status(f"Search failed: {err}", "error", 6)
                 else:
-                    self.results = results
                     self.search_error = None
-                    self.selected = 0
-                    self.scroll_top = 0
+                    if self.view == "search":
+                        self.results = results
+                        self.selected = 0
+                        self.scroll_top = 0
+                    else:
+                        self.search_results = results
+                        self.search_selected = 0
+                        self.search_scroll = 0
                     self._set_status(f"Found {len(results)} result{'s' if len(results) != 1 else ''}", "ok", 3)
+            elif kind == "lib":
+                _, gen, tracks = msg
+                if gen != self.lib_gen:
+                    continue
+                self.lib_scanning = False
+                prev = self._selected_result() if self.view == "library" else None
+                self.library = tracks
+                if self.view == "library":
+                    self.results = self.library
+                    keep = 0
+                    if prev is not None and getattr(prev, "local", False):
+                        for i, t in enumerate(tracks):
+                            if t.url == prev.url:
+                                keep = i
+                                break
+                    self.selected = min(keep, max(0, len(tracks) - 1))
+                    self._ensure_selected_visible()
+                    self.lib_selected = self.selected
+                    self.lib_scroll = self.scroll_top
+                n = len(tracks)
+                self._set_status(f"Library: {n} track{'s' if n != 1 else ''}", "ok", 3)
+                if tracks:
+                    self._enrich_library(gen, tracks)
             elif kind == "resolve":
                 _, gen, info, err, res = msg
                 if gen != self.resolve_gen:
@@ -1179,7 +1411,10 @@ class App:
             self.prev_lines = []
             return
         if self.overlay:
-            if key in ("esc", "q", "ctrl-k", "?", "enter", "i"):
+            if key == "ctrl-k":
+                self.overlay = None
+                self._set_view("library" if self.view == "search" else "search")
+            elif key in ("esc", "q", "?", "enter", "i"):
                 self.overlay = None
             return
         if self.input_active:
@@ -1191,7 +1426,7 @@ class App:
         if key in ("/", "ctrl-f"):
             self._open_input()
             return
-        if key in ("?", "ctrl-k"):
+        if key == "?":
             self.overlay = "help"
             return
         if key == "i":
@@ -1223,11 +1458,19 @@ class App:
             res = self._selected_result()
             if res is not None:
                 self.play_result(res)
-            elif not self.results and not self.searching:
+            elif not self.results and not self.searching and self.view == "search":
                 self._open_input()
             return
         if key == "d":
             self._download_selected()
+            return
+        if key == "l" or key == "ctrl-k":
+            self._set_view("library" if self.view == "search" else "search")
+            return
+        if key == "r":
+            if self.view == "library":
+                self.refresh_library()
+                self._set_status("Rescanning library…", "info", 2)
             return
         if key == " ":
             self._toggle_pause()
@@ -1417,7 +1660,8 @@ class App:
             spin = SPINNER[int(time.monotonic() * 10) % len(SPINNER)]
             return f"{spin} Resolving stream…", C_YELLOW
         if st == "playing":
-            return "● Streaming", C_GREEN_HI
+            kind = "Playing" if (self.now is not None and self.now.local) else "Streaming"
+            return f"● {kind}", C_GREEN_HI
         if st == "paused":
             return "❚❚ Paused", C_YELLOW
         if st == "stopped":
@@ -1431,7 +1675,8 @@ class App:
         if st == "resolving":
             return "[Resolving]", C_YELLOW
         if st == "playing":
-            return "[Streaming]", C_GREEN_HI
+            kind = "Playing" if (self.now is not None and self.now.local) else "Streaming"
+            return f"[{kind}]", C_GREEN_HI
         if st == "paused":
             return "[Paused]", C_YELLOW
         if st == "stopped":
@@ -1490,8 +1735,10 @@ class App:
         rows = [
             ("/  ·  Ctrl+F", "Search YouTube (or paste a URL)"),
             ("↑ ↓", "Select result"),
-            ("Enter", "Play selected (stream via mpv)"),
+            ("Enter", "Play selected (stream or local file)"),
             ("d", "Download audio → ~/Music/Nullify"),
+            ("Ctrl+K  ·  l", "Toggle local library"),
+            ("r", "Rescan library (Library view)"),
             ("Space", "Pause / resume"),
             ("← →", "Seek −5s / +5s"),
             ("+  ·  −", "Volume up / down"),
@@ -1500,7 +1747,7 @@ class App:
             ("f", "Fullscreen visualizer"),
             ("e", "Cycle EQ preset"),
             ("i", "Track info"),
-            ("Ctrl+K  ·  ?", "Toggle this help"),
+            ("?", "Toggle this help"),
             ("Esc", "Back / close overlay"),
             ("q  ·  Ctrl+C", "Quit"),
         ]
@@ -1518,12 +1765,21 @@ class App:
         return out
 
     def _info_box(self, W: int, H: int) -> list[str]:
-        state_lbl = {"idle": "Idle", "resolving": "Resolving…", "playing": "Streaming",
+        state_lbl = {"idle": "Idle", "resolving": "Resolving…",
+                     "playing": "Playing" if (self.now is not None and self.now.local) else "Streaming",
                      "paused": "Paused", "stopped": "Stopped", "error": "Error"}.get(self.state, self.state)
         res = self.now
         kv: list[tuple[str, str]] = []
         if res is None:
             kv = [("Track", "Nothing playing"), ("State", state_lbl)]
+        elif res.local:
+            kv = [
+                ("Title", res.title),
+                ("Artist", res.channel or "—"),
+                ("Duration", fmt_time(res.duration) if res.duration else "—"),
+                ("File", res.url),
+                ("State", state_lbl + (f"   {fmt_time(self.time_pos)} / {fmt_time(self.duration)}" if self.duration else "")),
+            ]
         else:
             kv = [
                 ("Title", res.title),
@@ -1606,12 +1862,17 @@ class App:
         # row 0 — header
         logo = paint("N U L L I F Y", C_GREEN, bold=True)
         left = " " + logo
-        search_active = self.input_active or (not self.results and not self.searching)
-        tab_search = (paint(" Search ", C_TAB_ON_FG, True, C_TAB_ON_BG) if search_active
-                      else paint(" Search ", C_DIM, bg=C_CHIP_BG))
-        tab_results = (paint(" Results ", C_TAB_ON_FG, True, C_TAB_ON_BG) if not search_active
-                       else paint(" Results ", C_DIM, bg=C_CHIP_BG))
-        right = " " + tab_search + " " + tab_results + " "
+        on_search = self.view == "search"
+        search_active = on_search and (self.input_active or (not self.results and not self.searching))
+        results_active = on_search and not search_active
+        lib_active = self.view == "library"
+
+        def _tab(label: str, on: bool) -> str:
+            return (paint(f" {label} ", C_TAB_ON_FG, True, C_TAB_ON_BG) if on
+                    else paint(f" {label} ", C_DIM, bg=C_CHIP_BG))
+
+        right = (" " + _tab("Search", search_active) + " " + _tab("Library", lib_active)
+                 + " " + _tab("Results", results_active) + " ")
         gap = W - vis_w(left) - vis_w(right)
         lines[0] = fit(left + (" " * gap if gap > 0 else " ") + right, W)
 
@@ -1725,7 +1986,8 @@ class App:
         # SRC line
         pos = f"{self.selected + 1:02d}/{len(self.results):02d}" if self.results else "00/00"
         btxt, bcol2 = self._state_bracket()
-        lsrc = (" " + paint("SRC", C_DIM, True) + "  " + paint("YouTube", C_TEXT2) + "  "
+        lsrc = (" " + paint("SRC", C_DIM, True) + "  "
+                + paint("Library" if self.view == "library" else "YouTube", C_TEXT2) + "  "
                 + paint(pos, C_TEXT, True) + "  " + paint(btxt, bcol2, True))
         cur_job = None
         try:
@@ -1750,7 +2012,8 @@ class App:
         if dl_txt:
             rsrc = paint(dl_txt, C_YELLOW, True) + " "
         elif self.state == "playing":
-            rsrc = paint("● Streaming", C_GREEN_HI, True) + " "
+            kind = "Playing" if (self.now is not None and self.now.local) else "Streaming"
+            rsrc = paint(f"● {kind}", C_GREEN_HI, True) + " "
         elif self.state == "paused":
             rsrc = paint("❚❚ Paused", C_YELLOW, True) + " "
         else:
@@ -1764,16 +2027,36 @@ class App:
         rows = max(0, (H - 2) - results_y)
         self._results_area_rows = max(1, rows)
         if not self.fullscreen_vis:
-            q = clip(self.query or "", max(8, W - 30))
-            lsep = (paint("── ", C_DIM2) + paint("Results for", C_DIM)
-                    + (paint(f' "{q}" ', C_TEXT2, True) if self.query else " ")
-                    + (paint("  " + "searching…", C_DIM2) if self.searching and not self.results else ""))
+            if self.view == "library":
+                lsep = (paint("── ", C_DIM2) + paint("Local library", C_DIM)
+                        + paint("  " + clip(str(self.dest_dir), max(8, W - 46)), C_DIM2)
+                        + (paint("  scanning…", C_DIM2) if self.lib_scanning else ""))
+            else:
+                q = clip(self.query or "", max(8, W - 30))
+                lsep = (paint("── ", C_DIM2) + paint("Results for", C_DIM)
+                        + (paint(f' "{q}" ', C_TEXT2, True) if self.query else " ")
+                        + (paint("  " + "searching…", C_DIM2) if self.searching and not self.results else ""))
             rsep = paint(f" {len(self.results)} ──", C_GREEN_HI, True)
             dash = max(0, W - vis_w(lsep) - vis_w(rsep))
             lines[sep_y] = fit(lsep + paint("─" * dash, C_DIM2) + rsep, W)
 
             if not self.results:
-                if self.searching:
+                if self.view == "library":
+                    if self.lib_scanning:
+                        spin = SPINNER[int(now_m * 10) % len(SPINNER)]
+                        hint = ["", "  " + paint(spin, C_YELLOW, True) + "  "
+                                + paint("Scanning ", C_TEXT2) + paint(str(self.dest_dir), C_TEXT, True) + "…"]
+                    else:
+                        hint = [
+                            "",
+                            "  " + paint("No local tracks yet.", C_TEXT2),
+                            "",
+                            "  " + paint("Download tracks from search with ", C_DIM) + chip("d")
+                            + paint(" — they land in ", C_DIM) + paint(str(self.dest_dir), C_TEXT2),
+                            "  " + paint("Press ", C_DIM) + chip("r") + paint(" to rescan   ·   ", C_DIM)
+                            + chip("l") + paint(" back to search", C_DIM),
+                        ]
+                elif self.searching:
                     spin = SPINNER[int(now_m * 10) % len(SPINNER)]
                     hint = ["", "  " + paint(spin, C_YELLOW, True) + "  "
                             + paint("Searching YouTube for ", C_TEXT2)
@@ -1796,8 +2079,8 @@ class App:
                         + paint("visualizer mode", C_DIM),
                         "  " + chip("f") + "      " + paint("fullscreen visuals ", C_DIM) + chip("e") + "  "
                         + paint("EQ preset", C_DIM),
-                        "  " + chip("i") + "      " + paint("track info         ", C_DIM) + chip("Ctrl+K") + " " + chip("?") + "  "
-                        + paint("help", C_DIM),
+                        "  " + chip("i") + "      " + paint("track info         ", C_DIM) + chip("Ctrl+K") + " "
+                        + paint("library   ", C_DIM) + chip("?") + " " + paint("help", C_DIM),
                         "  " + chip("s") + "      " + paint("stop playback      ", C_DIM) + chip("q") + "  "
                         + paint("quit", C_DIM),
                     ]
@@ -1813,14 +2096,20 @@ class App:
                     else:
                         lines[results_y + i] = fit("", W)
 
-        # chips bar
-        chips = [("Esc", "Back"), ("Space", "Play/Pause"), ("Ctrl+K", "Help"), ("d", "Download"),
-                 ("v", "Visualizer"), ("e", "EQ"), ("i", "Info"), ("/", "Search"), ("Enter", "Play"), ("q", "Quit")]
-        parts = []
+        # chips bar — Library first, drop trailing chips that don't fit
+        chips = [("Ctrl+K", "Library"), ("Space", "Pause"), ("/", "Search"), ("Enter", "Play"),
+                 ("d", "Download"), ("v", "Visualizer"), ("e", "EQ"), ("i", "Info"), ("?", "Help"),
+                 ("q", "Quit")]
+        segs: list[str] = []
+        used = 1
         for k, label in chips:
-            parts.append(chip(k))
-            parts.append(" " + paint(label, C_TEXT2) + "  ")
-        lines[H - 2] = fit(" " + "".join(parts), W)
+            seg = chip(k) + " " + paint(label, C_TEXT2) + "  "
+            wseg = vis_w(seg)
+            if used + wseg > W:
+                break
+            segs.append(seg)
+            used += wseg
+        lines[H - 2] = fit(" " + "".join(segs), W)
 
         # footer
         if self.status_msg and now_m < self.status_until:
@@ -1876,7 +2165,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="nullify",
         description="Nullify — ad-free YouTube music for the terminal (CLIAMP-style TUI: search, stream, download).",
         epilog="Keys: / search · ↑/↓ select · Enter play · d download · Space pause · ←/→ seek · +/- volume · "
-               "s stop · v visualizer · f fullscreen · e EQ · i info · Ctrl+K/? help · q quit",
+               "s stop · v visualizer · f fullscreen · e EQ · i info · Ctrl+K/l library · ? help · q quit",
     )
     p.add_argument("query", nargs="*", help="optional search query or YouTube URL to start with")
     p.add_argument("-d", "--download", metavar="TARGET",
