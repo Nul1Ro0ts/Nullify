@@ -25,7 +25,8 @@ pick a result with the arrow keys, hit Enter to stream it through `mpv`, or pres
 ## Install
 
 ```bash
-cd ~/Projects/nullify
+git clone https://github.com/Nul1Ro0ts/Nullify
+cd Nullify
 ./install.sh
 ```
 
@@ -77,6 +78,7 @@ Set `NULLIFY_DEST=/some/dir` to change the default destination.
 | `Ctrl+L` | full redraw |
 | `Esc` | back / close overlay / cancel search input |
 | `q` or `Ctrl+C` | quit (stops mpv, ffmpeg, downloads) |
+| `l` | load (loads downloaded songs) |
 
 When a track ends, Nullify advances to the next result in the list
 automatically (and keeps going until the list ends or you quit).
