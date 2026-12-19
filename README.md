@@ -4,6 +4,9 @@ Ad-free YouTube music for the terminal — a retro, CLIAMP-style TUI: search You
 pick a result with the arrow keys, hit Enter to stream it through `mpv`, or press
 `d` to download the audio as `.m4a`. No account, no ads, no browser.
 
+<img width="1280" height="1229" alt="image" src="https://github.com/user-attachments/assets/fdd80ad3-8346-44dc-a5ea-afad7da568f3" />
+
+
 ```
  N U L L I F Y                                              Search   Results
  ⠋ Searching YouTube for "lofi hip hop radio"…  2.0s
